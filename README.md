@@ -156,33 +156,45 @@ Admin (JWT in httpOnly cookie):
 - `POST /api/admin/redeem` — `{ "code", "phone" }` single-use collection check
 - `GET /api/admin/export.csv` — includes size + winner columns
 
-## Production build & deploy notes
+## Production deployment (current setup)
 
-```bash
-# backend
-cd backend
-npm install
-npx prisma generate
-npx prisma migrate deploy
-npm run seed
-npm run build
-npm start
+### Backend — Hostinger
 
-# frontend
-cd frontend
-npm install
-npm run build   # output in dist/, deploy to Vercel/Netlify
-```
+- Live at **https://splashy-firebrick-turtle-20.hostingersite.com**
+  (health check: `GET /api/health`).
+- Deployed from this repo, branch `main`, root directory `backend`,
+  framework preset Express · Node.js 22.x, entry file `dist/src/index.js`.
+- Environment variables (Hostinger): `NODE_ENV=production`,
+  `DATABASE_URL` (Neon PostgreSQL), `FRONTEND_ORIGIN` (exact frontend
+  origin, no trailing slash), `ADMIN_EMAIL` / `ADMIN_PASSWORD`,
+  `JWT_SECRET`, `HASH_PEPPER`, `TURNSTILE_SECRET_KEY`, and the SMS gateway
+  variables once a provider is taken.
+- After changing env vars, redeploy. Run `npx prisma migrate deploy` and
+  `npm run seed` against the production database whenever the schema or
+  admin account changes.
 
-- Frontend: Vercel/Netlify free tier is enough. Set `VITE_API_BASE_URL` to the
-  production backend URL and `VITE_TURNSTILE_SITE_KEY`. Add the SPA rewrite
-  described under "Admin page" so `/admin` works in production.
-- Backend: use a small **paid** always-on instance (Railway Hobby / Render
-  Starter, ~USD 5–7/month) during the campaign — free tiers sleep and take
-  ~30s to wake. Set `NODE_ENV=production`, `FRONTEND_ORIGIN` to the real
-  frontend domain, strong `JWT_SECRET`, Turnstile secret, and SMS gateway keys.
+### Frontend — Cloudflare Workers (static assets)
+
+- Deployed from this repo, branch `main`, as a Workers static-assets site
+  using the root `wrangler.jsonc` (`assets.directory: ./frontend/dist`,
+  SPA fallback for `/admin`).
+- Build command: `cd frontend && npm install && npm run build`
+- Deploy command: `npx wrangler deploy`
+- Root directory / path: repo root (`/`).
+- Build variables go in **Settings → Build → Build variables and
+  secrets** (not runtime Variables and Secrets — Vite reads them at build
+  time): `VITE_API_BASE_URL=https://splashy-firebrick-turtle-20.hostingersite.com`
+  (no `/api` suffix) and `VITE_TURNSTILE_SITE_KEY`.
+- Every push to `main` triggers a new Cloudflare build automatically.
+
+### Keeping the two sides in sync
+
+- Backend `FRONTEND_ORIGIN` must exactly match the frontend domain
+  (workers.dev URL or custom domain), otherwise CORS blocks API calls and
+  the admin cookie will not work.
+- The Cloudflare Turnstile widget must list the frontend domain as a
+  hostname, otherwise the verification box will not render on the form.
 - Database: Neon PostgreSQL. Keep the connection string only in env vars.
-- Use an HTTPS subdomain, e.g. `giveaway.yourbrand.com`.
 - SMS gateway payload: the backend POSTs JSON `{ to, message, senderId }` with
   `Authorization: Bearer <key>`. If your provider uses a different format,
   adapt `backend/src/services/sms.ts` (single place).
