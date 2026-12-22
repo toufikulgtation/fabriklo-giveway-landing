@@ -350,6 +350,7 @@ export default function Landing() {
   const [submitting, setSubmitting] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState<string | undefined>(undefined);
   const [resendIn, setResendIn] = useState(0);
+  const [formInView, setFormInView] = useState(false);
   const ticketRef = useRef<HTMLDivElement>(null);
 
   const turnstileSiteKey = import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined;
@@ -387,6 +388,25 @@ export default function Landing() {
 
   useEffect(() => {
     if (step !== "form") window.scrollTo({ top: 0 });
+  }, [step]);
+
+  // Hide the sticky mobile register bar while the registration form itself
+  // is on screen, so the form's own submit button is the only one visible.
+  // rootMargin expands the viewport a little so the bar slides away just
+  // before the form arrives and returns once the user scrolls away from it.
+  useEffect(() => {
+    if (step !== "form") {
+      setFormInView(false);
+      return;
+    }
+    const ticket = ticketRef.current;
+    if (!ticket || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      ([entry]) => setFormInView(entry.isIntersecting),
+      { rootMargin: "80px 0px 120px 0px", threshold: 0 },
+    );
+    observer.observe(ticket);
+    return () => observer.disconnect();
   }, [step]);
 
   const scrollToForm = () => {
@@ -902,10 +922,19 @@ export default function Landing() {
 
       <Footer />
 
-      {/* Sticky mobile register bar */}
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-paper/95 px-5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur lg:hidden">
+      {/* Sticky mobile register bar — hidden while the form is in view so
+          it never duplicates the form's own submit button. */}
+      <div
+        aria-hidden={formInView}
+        className={`fixed inset-x-0 bottom-0 z-40 border-t border-line bg-paper/95 px-5 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))] backdrop-blur transition-all duration-300 ease-out lg:hidden ${
+          formInView
+            ? "pointer-events-none translate-y-full opacity-0"
+            : "translate-y-0 opacity-100"
+        }`}
+      >
         <button
           type="button"
+          tabIndex={formInView ? -1 : 0}
           onClick={scrollToForm}
           className="flex h-[58px] w-full items-center justify-center gap-3 rounded-full bg-brand text-[17px] font-bold text-white shadow-lg shadow-brand/25 transition hover:bg-brand-dark active:scale-[0.99]"
         >
