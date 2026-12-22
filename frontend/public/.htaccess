@@ -1,0 +1,15 @@
+# Fabriklo giveaway SPA fallback (Hostinger / Apache)
+# Serve real files and directories as-is; send every other route
+# (e.g. /admin) to index.html so the React app can handle it.
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # Existing files and directories are served directly.
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # Everything else falls back to the SPA entry point.
+  RewriteRule ^ index.html [L]
+</IfModule>
