@@ -1,0 +1,13 @@
+{
+  // Fabriklo giveaway frontend — Cloudflare Workers static assets.
+  // Build first (dashboard build command):
+  //   cd frontend && npm install && npm run build
+  // Then deploy from repo root: npx wrangler deploy
+  "name": "fabriklo-giveway",
+  "compatibility_date": "2025-01-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./frontend/dist",
+    "not_found_handling": "single-page-application"
+  }
+}
