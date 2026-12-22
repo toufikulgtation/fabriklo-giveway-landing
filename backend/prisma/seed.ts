@@ -2,18 +2,17 @@ import dotenv from "dotenv";
 
 dotenv.config();
 import { PrismaClient } from "@prisma/client";
-import * as bcrypt from "bcryptjs";
+import bcrypt from "bcryptjs";
 
 const prisma = new PrismaClient();
 
 async function main() {
   const title = process.env.CAMPAIGN_TITLE ?? "Giveaway Campaign";
-  const totalSlots = Number(process.env.CAMPAIGN_TOTAL_SLOTS ?? 1000);
 
   const existing = await prisma.campaign.findFirst({ where: { isActive: true } });
   if (!existing) {
-    const campaign = await prisma.campaign.create({ data: { title, totalSlots, isActive: true } });
-    console.log(`Campaign created: #${campaign.id} "${campaign.title}" (${campaign.totalSlots} slots)`);
+    const campaign = await prisma.campaign.create({ data: { title, isActive: true } });
+    console.log(`Campaign created: #${campaign.id} "${campaign.title}" (unlimited registration, winners by draw)`);
   } else {
     console.log(`Active campaign already exists: #${existing.id} "${existing.title}"`);
   }

@@ -48,15 +48,18 @@ async function issueOtp(phone: string) {
 /* GET /api/campaign/status */
 registrationRouter.get("/campaign/status", async (_req: Request, res: Response) => {
   const campaign = await getActiveCampaign();
-  if (!campaign) return res.json({ active: false, slotsLeft: 0, totalSlots: 0 });
+  if (!campaign) return res.json({ active: false, totalRegistrations: 0 });
   const now = new Date();
   const inWindow =
     (!campaign.startsAt || campaign.startsAt <= now) && (!campaign.endsAt || campaign.endsAt >= now);
+  // Registration is unlimited; winners are selected by draw.
+  const totalRegistrations = await prisma.registration.count({
+    where: { campaignId: campaign.id, status: { in: ["confirmed", "redeemed"] } },
+  });
   res.json({
     active: inWindow,
     title: campaign.title,
-    totalSlots: campaign.totalSlots,
-    slotsLeft: Math.max(0, campaign.totalSlots - campaign.confirmedCount),
+    totalRegistrations,
   });
 });
 
@@ -64,6 +67,7 @@ const startSchema = z.object({
   name: z.string().trim().min(2).max(100),
   phone: z.string().trim().min(6).max(20),
   address: z.string().trim().min(5).max(300),
+  size: z.enum(["M", "L", "XL", "XXL"]),
   fingerprint: z.string().trim().min(8).max(200),
   turnstileToken: z.string().optional(),
 });
@@ -72,7 +76,7 @@ const startSchema = z.object({
 registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Request, res: Response) => {
   const parsed = startSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Please fill in all fields correctly." });
-  const { name, address, fingerprint, turnstileToken } = parsed.data;
+  const { name, address, size, fingerprint, turnstileToken } = parsed.data;
 
   const phone = normalizeBdPhone(parsed.data.phone);
   if (!phone) return res.status(400).json({ error: "Please enter a valid Bangladeshi mobile number." });
@@ -130,7 +134,7 @@ registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Requ
   if (isSamePending && existing) {
     await prisma.registration.update({
       where: { id: existing.id },
-      data: { name, address, ipAddress: ip ?? null, userAgent: req.get("user-agent") ?? null, riskFlags },
+      data: { name, address, size, ipAddress: ip ?? null, userAgent: req.get("user-agent") ?? null, riskFlags } as any,
     });
   } else {
     await prisma.registration.create({
@@ -139,12 +143,13 @@ registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Requ
         name,
         phone,
         address,
+        size,
         deviceFingerprintHash: fpHash,
         ipAddress: ip ?? null,
         userAgent: req.get("user-agent") ?? null,
         status: "pending_otp",
         riskFlags,
-      },
+      } as any,
     });
   }
 
@@ -195,36 +200,22 @@ registrationRouter.post("/registrations/verify", otpVerifyLimiter, async (req: R
     return res.status(400).json({ error: left > 0 ? `Wrong OTP. ${left} attempt(s) left.` : "Wrong OTP. Please request a new one." });
   }
 
-  // Reserve a slot atomically: lock the campaign row inside the transaction
-  // so concurrent verifications can never confirm more than totalSlots.
+  // Registration is unlimited: every verified registration is confirmed
+  // with a unique code and entered into the winner draw.
   const result = await prisma.$transaction(async (tx: any) => {
-    const rows = await tx.$queryRaw<Array<{ id: number; total_slots: number; confirmed_count: number }>>`
-      SELECT id, total_slots, confirmed_count FROM campaigns WHERE id = ${campaign.id} FOR UPDATE`;
-    const locked = rows[0];
     const fresh = await tx.registration.findUnique({ where: { id: registration.id } });
     if (!fresh || fresh.status !== "pending_otp") {
       return { alreadyDone: true as const, status: fresh?.status, code: fresh?.code ?? null };
     }
-
-    const hasSlot = locked.confirmed_count < locked.total_slots;
     let code = generateRegistrationCode();
-    // Ensure code uniqueness (extremely unlikely to collide; retry a few times).
     for (let i = 0; i < 5; i++) {
       const clash = await tx.registration.findUnique({ where: { code } });
       if (!clash) break;
       code = generateRegistrationCode();
     }
-
-    if (hasSlot) {
-      await tx.campaign.update({ where: { id: campaign.id }, data: { confirmedCount: { increment: 1 } } });
-    }
     const updated = await tx.registration.update({
       where: { id: registration.id },
-      data: {
-        status: hasSlot ? "confirmed" : "waitlisted",
-        code,
-        verifiedAt: new Date(),
-      },
+      data: { status: "confirmed", code, verifiedAt: new Date() },
     });
     await tx.otpCode.update({ where: { id: otpRecord.id }, data: { consumedAt: new Date() } });
     return { alreadyDone: false as const, status: updated.status, code: updated.code };
@@ -239,9 +230,7 @@ registrationRouter.post("/registrations/verify", otpVerifyLimiter, async (req: R
   try {
     await sendSms(
       phone,
-      result.status === "confirmed"
-        ? `Registration confirmed. Your code is ${result.code}. Please keep it safe.`
-        : `Registration received. You are on the waitlist. Your code is ${result.code}.`
+      `Registration confirmed. Your code is ${result.code}. Winners are selected by draw and notified by SMS. Please keep your code safe.`
     );
   } catch (err) {
     console.error("Confirmation SMS failed:", err);

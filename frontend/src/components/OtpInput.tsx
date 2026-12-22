@@ -17,7 +17,7 @@ export default function OtpInput({ value, onChange, disabled }: Props) {
   };
 
   return (
-    <div className="flex justify-center gap-2">
+    <div className="flex justify-center gap-2 sm:gap-2.5">
       {digits.map((digit, i) => (
         <input
           key={i}
@@ -49,7 +49,7 @@ export default function OtpInput({ value, onChange, disabled }: Props) {
             const text = e.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
             if (text) onChange(text);
           }}
-          className="h-14 w-11 rounded-xl border border-slate-300 bg-white text-center text-xl font-bold text-slate-900 outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-100 disabled:opacity-50"
+          className="h-[62px] w-12 rounded-[14px] border-[1.5px] border-warm-border bg-white text-center text-2xl font-extrabold text-ink caret-brand outline-none transition focus:border-brand focus:ring-4 focus:ring-brand/10 disabled:opacity-50 sm:h-[68px] sm:w-14"
           aria-label={`OTP digit ${i + 1}`}
         />
       ))}

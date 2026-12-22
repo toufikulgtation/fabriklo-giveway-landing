@@ -10,16 +10,23 @@ datasource db {
 enum RegistrationStatus {
   pending_otp
   confirmed
+  // Legacy value from the old slot/waitlist design. No longer assigned:
+  // registration is unlimited and winners are selected by draw.
   waitlisted
   redeemed
   cancelled
 }
 
+enum ShirtSize {
+  M
+  L
+  XL
+  XXL
+}
+
 model Campaign {
   id             Int            @id @default(autoincrement())
   title          String
-  totalSlots     Int            @default(1000) @map("total_slots")
-  confirmedCount Int            @default(0) @map("confirmed_count")
   startsAt       DateTime?      @map("starts_at")
   endsAt         DateTime?      @map("ends_at")
   isActive       Boolean        @default(true) @map("is_active")
@@ -36,6 +43,7 @@ model Registration {
   name                  String
   phone                 String
   address               String
+  size                  ShirtSize?
   deviceFingerprintHash String             @map("device_fingerprint_hash")
   ipAddress             String?            @map("ip_address")
   userAgent             String?            @map("user_agent")
@@ -44,11 +52,15 @@ model Registration {
   riskFlags             Json?              @map("risk_flags")
   createdAt             DateTime           @default(now()) @map("created_at")
   verifiedAt            DateTime?          @map("verified_at")
+  isWinner              Boolean            @default(false) @map("is_winner")
+  winnerAt              DateTime?          @map("winner_at")
+  drawBatch             String?            @map("draw_batch")
   redeemedAt            DateTime?          @map("redeemed_at")
 
   @@unique([campaignId, phone])
   @@unique([campaignId, deviceFingerprintHash])
   @@index([status])
+  @@index([isWinner])
   @@map("registrations")
 }
 

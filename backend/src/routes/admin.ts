@@ -1,11 +1,13 @@
 import { Router, Response } from "express";
 import { z } from "zod";
-import * as bcrypt from "bcryptjs";
+import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { prisma } from "../lib/prisma";
 import { env } from "../lib/env";
 import { AdminRequest, requireAdmin } from "../middleware/adminAuth";
 import { adminLoginLimiter } from "../middleware/rateLimit";
+import crypto from "crypto";
+import { normalizeBdPhone } from "../lib/phone";
 
 export const adminRouter = Router();
 
@@ -44,18 +46,28 @@ adminRouter.post("/logout", (_req, res: Response) => {
 /* GET /api/admin/stats */
 adminRouter.get("/stats", requireAdmin, async (_req: AdminRequest, res: Response) => {
   const campaign = await prisma.campaign.findFirst({ where: { isActive: true }, orderBy: { id: "asc" } });
-  const grouped = await prisma.registration.groupBy({
-    by: ["status"],
-    where: campaign ? { campaignId: campaign.id } : undefined,
-    _count: { _all: true },
-  });
+  const where = campaign ? { campaignId: campaign.id } : undefined;
+  const [grouped, winners, redeemed, bySize] = await Promise.all([
+    prisma.registration.groupBy({ by: ["status"], where, _count: { _all: true } }),
+    (prisma.registration as any).count({ where: { ...where, isWinner: true, status: { not: "cancelled" } } }),
+    prisma.registration.count({ where: { ...where, status: "redeemed" } }),
+    (prisma.registration as any).groupBy({
+      by: ["size"],
+      where: { ...where, status: { in: ["confirmed", "redeemed"] } },
+      _count: { _all: true },
+    }),
+  ]);
   const byStatus: Record<string, number> = {};
   for (const g of grouped) byStatus[g.status] = g._count._all;
+  const sizeCounts: Record<string, number> = {};
+  for (const g of bySize) if (g.size) sizeCounts[g.size] = g._count._all;
   res.json({
-    campaign: campaign
-      ? { title: campaign.title, totalSlots: campaign.totalSlots, confirmedCount: campaign.confirmedCount }
-      : null,
+    campaign: campaign ? { title: campaign.title } : null,
+    totalRegistrations: (byStatus.confirmed ?? 0) + (byStatus.redeemed ?? 0),
+    winners,
+    redeemed,
     byStatus,
+    bySize: sizeCounts,
   });
 });
 
@@ -68,6 +80,7 @@ adminRouter.get("/registrations", requireAdmin, async (req: AdminRequest, res: R
 
   const where: Record<string, unknown> = {};
   if (status) where.status = status;
+  if (req.query.winner === "true") where.isWinner = true;
   if (search) {
     where.OR = [
       { phone: { contains: search } },
@@ -78,14 +91,15 @@ adminRouter.get("/registrations", requireAdmin, async (req: AdminRequest, res: R
 
   const [total, items] = await Promise.all([
     prisma.registration.count({ where: where as never }),
-    prisma.registration.findMany({
+    (prisma.registration as any).findMany({
       where: where as never,
       orderBy: { createdAt: "desc" },
       skip: (page - 1) * limit,
       take: limit,
       select: {
-        id: true, name: true, phone: true, address: true, code: true, status: true,
-        ipAddress: true, riskFlags: true, createdAt: true, verifiedAt: true, redeemedAt: true,
+        id: true, name: true, phone: true, address: true, size: true, code: true, status: true,
+        ipAddress: true, riskFlags: true, createdAt: true, verifiedAt: true,
+        isWinner: true, winnerAt: true, drawBatch: true, redeemedAt: true,
       },
     }),
   ]);
@@ -106,8 +120,8 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
   if (!registration) return res.status(404).json({ error: "Registration not found." });
 
   if (parsed.data.action === "redeem") {
-    if (registration.status !== "confirmed") {
-      return res.status(400).json({ error: "Only a confirmed registration can be redeemed." });
+    if (registration.status !== "confirmed" || !(registration as any).isWinner) {
+      return res.status(400).json({ error: "Only a draw winner can be redeemed." });
     }
     const updated = await prisma.registration.update({
       where: { id },
@@ -118,24 +132,11 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
 
   if (parsed.data.action === "cancel") {
     if (registration.status === "cancelled") return res.json({ id, status: "cancelled" });
-    const updated = await prisma.$transaction(async (tx: any) => {
-      const reg = await tx.registration.update({ where: { id }, data: { status: "cancelled" } });
-      // Free the slot and promote the oldest waitlisted registration.
-      if (registration.status === "confirmed") {
-        const next = await tx.registration.findFirst({
-          where: { campaignId: registration.campaignId, status: "waitlisted" },
-          orderBy: { verifiedAt: "asc" },
-        });
-        if (next) {
-          await tx.registration.update({ where: { id: next.id }, data: { status: "confirmed" } });
-        } else {
-          await tx.campaign.update({
-            where: { id: registration.campaignId },
-            data: { confirmedCount: { decrement: 1 } },
-          });
-        }
-      }
-      return reg;
+    // Cancelling frees nothing (registration is unlimited); the entry is
+    // excluded from future draws and can no longer be redeemed.
+    const updated = await prisma.registration.update({
+      where: { id },
+      data: { status: "cancelled" },
     });
     return res.json({ id: updated.id, status: updated.status });
   }
@@ -147,25 +148,108 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
   }
   const updated = await prisma.registration.update({
     where: { id },
-    data: { status: "pending_otp", code: null, verifiedAt: null },
+    data: { status: "pending_otp", code: null, verifiedAt: null, isWinner: false, winnerAt: null, drawBatch: null } as any,
   });
   res.json({ id: updated.id, status: updated.status });
 });
 
 /* GET /api/admin/export.csv */
 adminRouter.get("/export.csv", requireAdmin, async (_req: AdminRequest, res: Response) => {
-  const items = await prisma.registration.findMany({
+  const items = await (prisma.registration as any).findMany({
     orderBy: { createdAt: "asc" },
-    select: { id: true, name: true, phone: true, address: true, code: true, status: true, createdAt: true, verifiedAt: true, redeemedAt: true },
+    select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, isWinner: true, winnerAt: true, drawBatch: true, createdAt: true, verifiedAt: true, redeemedAt: true },
   });
   const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
-  const header = "id,name,phone,address,code,status,created_at,verified_at,redeemed_at";
+  const header = "id,name,phone,address,size,code,status,is_winner,winner_at,draw_batch,created_at,verified_at,redeemed_at";
   const lines = items.map((r: any) =>
-    [r.id, r.name, r.phone, r.address, r.code ?? "", r.status, r.createdAt.toISOString(), r.verifiedAt?.toISOString() ?? "", r.redeemedAt?.toISOString() ?? ""]
+    [r.id, r.name, r.phone, r.address, r.size ?? "", r.code ?? "", r.status, r.isWinner ? "yes" : "no", r.winnerAt?.toISOString() ?? "", r.drawBatch ?? "", r.createdAt.toISOString(), r.verifiedAt?.toISOString() ?? "", r.redeemedAt?.toISOString() ?? ""]
       .map(esc)
       .join(",")
   );
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", "attachment; filename=registrations.csv");
   res.send([header, ...lines].join("\n"));
+});
+
+const drawSchema = z.object({ count: z.number().int().min(1).max(10000) });
+
+/* POST /api/admin/draw { count } — randomly select N winners by draw.
+   Eligible: verified (confirmed), not cancelled, not already a winner.
+   Uses crypto.randomInt Fisher-Yates shuffle for a fair draw. */
+adminRouter.post("/draw", requireAdmin, async (req: AdminRequest, res: Response) => {
+  const parsed = drawSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Provide count: how many winners to draw." });
+
+  const campaign = await prisma.campaign.findFirst({ where: { isActive: true }, orderBy: { id: "asc" } });
+  if (!campaign) return res.status(400).json({ error: "No active campaign." });
+
+  const eligible = await (prisma.registration as any).findMany({
+    where: { campaignId: campaign.id, status: "confirmed", isWinner: false },
+    select: { id: true },
+  });
+  if (eligible.length === 0) {
+    return res.status(400).json({ error: "No eligible registrations left for the draw." });
+  }
+  const count = Math.min(parsed.data.count, eligible.length);
+
+  const ids = eligible.map((r: any) => r.id as number);
+  for (let i = ids.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+  }
+  const winnerIds = ids.slice(0, count);
+  const drawBatch = `draw-${new Date().toISOString()}`;
+  const winnerAt = new Date();
+
+  await (prisma.registration as any).updateMany({
+    where: { id: { in: winnerIds } },
+    data: { isWinner: true, winnerAt, drawBatch },
+  });
+
+  const winners = await (prisma.registration as any).findMany({
+    where: { id: { in: winnerIds } },
+    orderBy: { winnerAt: "desc" },
+    select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, winnerAt: true, drawBatch: true },
+  });
+  res.json({ drawBatch, requested: parsed.data.count, drawn: winners.length, eligibleBeforeDraw: eligible.length, winners });
+});
+
+/* GET /api/admin/winners */
+adminRouter.get("/winners", requireAdmin, async (_req: AdminRequest, res: Response) => {
+  const winners = await (prisma.registration as any).findMany({
+    where: { isWinner: true, status: { not: "cancelled" } },
+    orderBy: { winnerAt: "desc" },
+    select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, winnerAt: true, drawBatch: true, redeemedAt: true },
+  });
+  res.json({ total: winners.length, winners });
+});
+
+const redeemSchema = z.object({ code: z.string().trim().min(3), phone: z.string().trim().min(6).max(20) });
+
+/* POST /api/admin/redeem { code, phone } — single-use collection check:
+   code must belong to a winner and match the registered mobile number. */
+adminRouter.post("/redeem", requireAdmin, async (req: AdminRequest, res: Response) => {
+  const parsed = redeemSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "Provide the registration code and mobile number." });
+  const phone = normalizeBdPhone(parsed.data.phone);
+  if (!phone) return res.status(400).json({ error: "Please enter a valid Bangladeshi mobile number." });
+
+  const registration = await (prisma.registration as any).findUnique({
+    where: { code: parsed.data.code.toUpperCase() },
+  });
+  if (!registration) return res.status(404).json({ error: "Registration code not found." });
+  if (registration.phone !== phone) {
+    return res.status(400).json({ error: "This code does not match the registered mobile number." });
+  }
+  if (!registration.isWinner || registration.status === "cancelled") {
+    return res.status(400).json({ error: "This registration is not a draw winner." });
+  }
+  if (registration.status === "redeemed") {
+    return res.status(409).json({ error: "This code has already been redeemed." });
+  }
+  const updated = await prisma.registration.update({
+    where: { id: registration.id },
+    data: { status: "redeemed", redeemedAt: new Date() },
+  });
+  res.json({ id: updated.id, status: updated.status, name: registration.name, size: registration.size });
 });

@@ -64,7 +64,7 @@ Edit `backend/.env` before migrating:
 | `JWT_SECRET` | Long random secret for admin tokens |
 | `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile secret. Empty = captcha skipped (dev only) |
 | `SMS_GATEWAY_URL` / `SMS_GATEWAY_API_KEY` / `SMS_SENDER_ID` | SMS provider. Empty = OTP logged to console (dev only) |
-| `CAMPAIGN_TITLE` / `CAMPAIGN_TOTAL_SLOTS` | Seed defaults (1000 slots) |
+| `CAMPAIGN_TITLE` | Seed default campaign title (registration is unlimited; winners by draw) |
 
 Backend runs on `http://localhost:4000`. Health check: `GET /api/health`.
 
@@ -101,9 +101,9 @@ Frontend runs on `http://localhost:5173`.
 
 Public:
 
-- `GET /api/campaign/status` — active?, slots left
-- `POST /api/registrations/start` — duplicate phone/device check **before** OTP, captcha, then OTP SMS
-- `POST /api/registrations/verify` — OTP check, atomic slot reserve (max 1000) or waitlist, unique code
+- `GET /api/campaign/status` — registration open?, total verified registrations
+- `POST /api/registrations/start` — `{ name, phone, address, size, fingerprint }`, duplicate phone/device check **before** OTP, captcha, then OTP SMS
+- `POST /api/registrations/verify` — OTP check, registration confirmed with unique code, entered into the draw
 - `POST /api/registrations/resend-otp` — 60s cooldown, hourly cap
 
 Admin (JWT in httpOnly cookie):
@@ -112,8 +112,12 @@ Admin (JWT in httpOnly cookie):
 - `GET /api/admin/stats`
 - `GET /api/admin/registrations?search=&status=&page=&limit=`
 - `PATCH /api/admin/registrations/:id` — `{ "action": "cancel" | "redeem" | "unblock" }`
-  (cancel frees the slot and promotes the oldest waitlisted participant)
-- `GET /api/admin/export.csv`
+  (cancel excludes the entry from future draws; redeem is winners-only)
+- `POST /api/admin/draw` — `{ "count": N }` randomly selects N winners from
+  verified, non-cancelled, not-yet-winner registrations
+- `GET /api/admin/winners` — winner list
+- `POST /api/admin/redeem` — `{ "code", "phone" }` single-use collection check
+- `GET /api/admin/export.csv` — includes size + winner columns
 
 ## Production build & deploy notes
 
@@ -154,8 +158,9 @@ npm run build   # output in dist/, deploy to Vercel/Netlify
 - [ ] Same device, different number → rejected
 - [ ] Wrong OTP 5 times → blocked; expired OTP rejected
 - [ ] Resend cooldown works; repeated OTP requests are limited
-- [ ] Slots full → waitlist; never more than 1,000 confirmed
-- [ ] Admin login, search, stats, CSV export, cancel (waitlist promoted), redeem
+- [ ] Registration stays open with no cap; every verified entry gets a code
+- [ ] Admin draw selects winners only from verified entries; no repeat winners
+- [ ] Admin login, search, stats, CSV export, cancel, winner redeem (code + phone)
 - [ ] Full flow on a mobile phone
 - [ ] Real SMS arrives from the production gateway; Turnstile enforced
 

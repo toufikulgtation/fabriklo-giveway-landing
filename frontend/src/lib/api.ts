@@ -30,8 +30,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
 export interface CampaignStatus {
   active: boolean;
   title?: string;
-  totalSlots: number;
-  slotsLeft: number;
+  totalRegistrations: number;
 }
 
 export const api = {
@@ -40,6 +39,8 @@ export const api = {
     name: string;
     phone: string;
     address: string;
+    /** T-shirt size chosen on the form; saved by the backend. */
+    size: "M" | "L" | "XL" | "XXL";
     fingerprint: string;
     turnstileToken?: string;
   }) =>
@@ -48,7 +49,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   verifyOtp: (body: { phone: string; otp: string }) =>
-    request<{ status: "confirmed" | "waitlisted"; code: string }>("/api/registrations/verify", {
+    request<{ status: "confirmed"; code: string }>("/api/registrations/verify", {
       method: "POST",
       body: JSON.stringify(body),
     }),

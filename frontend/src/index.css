@@ -1,7 +1,76 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap");
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+
+  /* Fabriklo v2 palette — solid colours only */
+  --color-navy: #1c1d39;
+  --color-ink: #14152b;
+  --color-brand: #f10915;
+  --color-brand-dark: #c90712;
+  --color-cream: #f7f3ec;
+  --color-paper: #fbf8f2;
+  --color-sand: #f1ebdf;
+  --color-line: #e8e0d2;
+  --color-warm-border: #ddd5c4;
+  --color-stitch: #cfc6b4;
+  --color-body: #4a4d5c;
+  --color-muted: #5c5f6b;
+  --color-faint: #8a8578;
+  --color-green: #0e7c5b;
+  --color-magenta: #c21847;
+  --color-mint: #7fc8a9;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
 body {
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  background-color: #f6f8fb;
-  color: #0b1f3a;
+  font-family: var(--font-sans);
+  background-color: var(--color-cream);
+  color: #17181f;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background-color: var(--color-brand);
+  color: #fff;
+}
+
+/* Outlined display text (stroke only, transparent fill) */
+.text-outline {
+  color: transparent;
+  -webkit-text-stroke: 2px var(--color-ink);
+}
+.text-outline-white {
+  color: transparent;
+  -webkit-text-stroke: 2px #fff;
+}
+
+/* Marquee strip */
+@keyframes marquee-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+.marquee-track {
+  animation: marquee-scroll 28s linear infinite;
+  will-change: transform;
+}
+.marquee:hover .marquee-track {
+  animation-play-state: paused;
+}
+@media (prefers-reduced-motion: reduce) {
+  .marquee-track {
+    animation: none;
+  }
+  html {
+    scroll-behavior: auto;
+  }
 }
