@@ -8,6 +8,7 @@ import { AdminRequest, requireAdmin } from "../middleware/adminAuth";
 import { adminLoginLimiter } from "../middleware/rateLimit";
 import crypto from "crypto";
 import { normalizeBdPhone } from "../lib/phone";
+import { audit } from "../lib/audit";
 
 export const adminRouter = Router();
 
@@ -24,6 +25,10 @@ adminRouter.post("/login", adminLoginLimiter, async (req, res: Response) => {
 
   const admin = await prisma.adminUser.findUnique({ where: { email: parsed.data.email.toLowerCase() } });
   if (!admin || !(await bcrypt.compare(parsed.data.password, admin.passwordHash))) {
+    await audit(req, "login_failed", `Failed sign-in attempt for ${parsed.data.email.toLowerCase()}`, {
+      id: admin?.id ?? null,
+      email: parsed.data.email.toLowerCase(),
+    });
     return res.status(401).json({ error: "Invalid email or password." });
   }
 
@@ -34,20 +39,33 @@ adminRouter.post("/login", adminLoginLimiter, async (req, res: Response) => {
     sameSite: env.isProduction ? "none" : "lax",
     maxAge: 12 * 60 * 60 * 1000,
   });
+  await audit(req, "login", "Admin signed in", { id: admin.id, email: admin.email });
   res.json({ message: "Logged in", email: admin.email });
 });
 
 /* POST /api/admin/logout */
-adminRouter.post("/logout", (_req, res: Response) => {
-  res.clearCookie("admin_token");
+adminRouter.post("/logout", requireAdmin, async (req: AdminRequest, res: Response) => {
+  await audit(req, "logout", "Admin signed out");
+  res.clearCookie("admin_token", {
+    httpOnly: true,
+    secure: env.isProduction,
+    sameSite: env.isProduction ? "none" : "lax",
+  });
   res.json({ message: "Logged out" });
+});
+
+/* GET /api/admin/me — who is signed in (session check for the panel) */
+adminRouter.get("/me", requireAdmin, (req: AdminRequest, res: Response) => {
+  res.json({ email: req.admin?.email ?? null });
 });
 
 /* GET /api/admin/stats */
 adminRouter.get("/stats", requireAdmin, async (_req: AdminRequest, res: Response) => {
   const campaign = await prisma.campaign.findFirst({ where: { isActive: true }, orderBy: { id: "asc" } });
   const where = campaign ? { campaignId: campaign.id } : undefined;
-  const [grouped, winners, redeemed, bySize] = await Promise.all([
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const [grouped, winners, redeemed, bySize, eligible, todayRegistrations, lastWinner, batchRows] = await Promise.all([
     prisma.registration.groupBy({ by: ["status"], where, _count: { _all: true } }),
     (prisma.registration as any).count({ where: { ...where, isWinner: true, status: { not: "cancelled" } } }),
     prisma.registration.count({ where: { ...where, status: "redeemed" } }),
@@ -55,6 +73,19 @@ adminRouter.get("/stats", requireAdmin, async (_req: AdminRequest, res: Response
       by: ["size"],
       where: { ...where, status: { in: ["confirmed", "redeemed"] } },
       _count: { _all: true },
+    }),
+    (prisma.registration as any).count({ where: { ...where, status: "confirmed", isWinner: false } }),
+    prisma.registration.count({ where: { ...where, status: { in: ["confirmed", "redeemed"] }, verifiedAt: { gte: startOfToday } } }),
+    (prisma.registration as any).findFirst({
+      where: { ...where, isWinner: true },
+      orderBy: { winnerAt: "desc" },
+      select: { winnerAt: true, drawBatch: true },
+    }),
+    (prisma.registration as any).groupBy({
+      by: ["drawBatch"],
+      where: { ...where, isWinner: true, drawBatch: { not: null } },
+      _count: { _all: true },
+      _max: { winnerAt: true },
     }),
   ]);
   const byStatus: Record<string, number> = {};
@@ -68,6 +99,20 @@ adminRouter.get("/stats", requireAdmin, async (_req: AdminRequest, res: Response
     redeemed,
     byStatus,
     bySize: sizeCounts,
+    eligible,
+    todayRegistrations,
+    drawBatches: batchRows.length,
+    lastDraw: lastWinner
+      ? {
+          at: lastWinner.winnerAt,
+          batch: lastWinner.drawBatch,
+          winners: batchRows.find((b: any) => b.drawBatch === lastWinner.drawBatch)?._count?._all ?? null,
+        }
+      : null,
+    recentBatches: batchRows
+      .map((b: any) => ({ batch: b.drawBatch, winners: b._count._all, at: b._max?.winnerAt ?? null }))
+      .sort((a: any, b: any) => String(b.at).localeCompare(String(a.at)))
+      .slice(0, 5),
   });
 });
 
@@ -80,6 +125,8 @@ adminRouter.get("/registrations", requireAdmin, async (req: AdminRequest, res: R
 
   const where: Record<string, unknown> = {};
   if (status) where.status = status;
+  const size = typeof req.query.size === "string" ? req.query.size : "";
+  if (["M", "L", "XL", "XXL"].includes(size)) where.size = size;
   if (req.query.winner === "true") where.isWinner = true;
   if (search) {
     where.OR = [
@@ -127,6 +174,7 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
       where: { id },
       data: { status: "redeemed", redeemedAt: new Date() },
     });
+    await audit(req, "redeem", `Redeemed ${registration.code ?? id} (${registration.name}) from registrations list`);
     return res.json({ id: updated.id, status: updated.status });
   }
 
@@ -138,6 +186,7 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
       where: { id },
       data: { status: "cancelled" },
     });
+    await audit(req, "cancel", `Cancelled registration ${registration.code ?? id} (${registration.name})`);
     return res.json({ id: updated.id, status: updated.status });
   }
 
@@ -150,11 +199,12 @@ adminRouter.patch("/registrations/:id", requireAdmin, async (req: AdminRequest, 
     where: { id },
     data: { status: "pending_otp", code: null, verifiedAt: null, isWinner: false, winnerAt: null, drawBatch: null } as any,
   });
+  await audit(req, "restore", `Restored/unblocked registration #${id} (${registration.name})`);
   res.json({ id: updated.id, status: updated.status });
 });
 
 /* GET /api/admin/export.csv */
-adminRouter.get("/export.csv", requireAdmin, async (_req: AdminRequest, res: Response) => {
+adminRouter.get("/export.csv", requireAdmin, async (req: AdminRequest, res: Response) => {
   const items = await (prisma.registration as any).findMany({
     orderBy: { createdAt: "asc" },
     select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, isWinner: true, winnerAt: true, drawBatch: true, createdAt: true, verifiedAt: true, redeemedAt: true },
@@ -166,6 +216,7 @@ adminRouter.get("/export.csv", requireAdmin, async (_req: AdminRequest, res: Res
       .map(esc)
       .join(",")
   );
+  await audit(req, "export_csv", `Exported ${items.length} registrations to CSV`);
   res.setHeader("Content-Type", "text/csv; charset=utf-8");
   res.setHeader("Content-Disposition", "attachment; filename=registrations.csv");
   res.send([header, ...lines].join("\n"));
@@ -211,17 +262,41 @@ adminRouter.post("/draw", requireAdmin, async (req: AdminRequest, res: Response)
     orderBy: { winnerAt: "desc" },
     select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, winnerAt: true, drawBatch: true },
   });
+  await audit(
+    req,
+    "draw",
+    `Drew ${winners.length} winners from ${eligible.length} eligible registrations (batch ${drawBatch})`
+  );
   res.json({ drawBatch, requested: parsed.data.count, drawn: winners.length, eligibleBeforeDraw: eligible.length, winners });
 });
 
-/* GET /api/admin/winners */
-adminRouter.get("/winners", requireAdmin, async (_req: AdminRequest, res: Response) => {
-  const winners = await (prisma.registration as any).findMany({
-    where: { isWinner: true, status: { not: "cancelled" } },
-    orderBy: { winnerAt: "desc" },
-    select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, winnerAt: true, drawBatch: true, redeemedAt: true },
-  });
-  res.json({ total: winners.length, winners });
+/* GET /api/admin/winners?search=&status=waiting|redeemed&page=&limit= */
+adminRouter.get("/winners", requireAdmin, async (req: AdminRequest, res: Response) => {
+  const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const status = typeof req.query.status === "string" ? req.query.status : "";
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20) || 20));
+  const where: Record<string, unknown> = { isWinner: true, status: { not: "cancelled" } };
+  if (status === "redeemed") where.status = "redeemed";
+  if (status === "waiting") where.status = "confirmed";
+  if (search) {
+    where.OR = [
+      { phone: { contains: search } },
+      { code: { contains: search, mode: "insensitive" } },
+      { name: { contains: search, mode: "insensitive" } },
+    ];
+  }
+  const [total, winners] = await Promise.all([
+    (prisma.registration as any).count({ where }),
+    (prisma.registration as any).findMany({
+      where,
+      orderBy: { winnerAt: "desc" },
+      skip: (page - 1) * limit,
+      take: limit,
+      select: { id: true, name: true, phone: true, address: true, size: true, code: true, status: true, winnerAt: true, drawBatch: true, redeemedAt: true },
+    }),
+  ]);
+  res.json({ total, page, limit, winners });
 });
 
 const redeemSchema = z.object({ code: z.string().trim().min(3), phone: z.string().trim().min(6).max(20) });
@@ -251,5 +326,39 @@ adminRouter.post("/redeem", requireAdmin, async (req: AdminRequest, res: Respons
     where: { id: registration.id },
     data: { status: "redeemed", redeemedAt: new Date() },
   });
+  await audit(req, "redeem", `Redeemed ${registration.code} (${registration.name}, size ${registration.size ?? "-"}) at collection`);
   res.json({ id: updated.id, status: updated.status, name: registration.name, size: registration.size });
+});
+
+/* GET /api/admin/audit?search=&action=&page=&limit= — append-only admin log */
+adminRouter.get("/audit", requireAdmin, async (req: AdminRequest, res: Response) => {
+  const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const action = typeof req.query.action === "string" ? req.query.action : "";
+  const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20) || 20));
+  const where: Record<string, unknown> = {};
+  if (action) where.action = action;
+  if (search) {
+    where.OR = [
+      { details: { contains: search, mode: "insensitive" } },
+      { adminEmail: { contains: search, mode: "insensitive" } },
+      { action: { contains: search, mode: "insensitive" } },
+    ];
+  }
+  try {
+    const [total, items] = await Promise.all([
+      (prisma as any).adminAuditLog.count({ where }),
+      (prisma as any).adminAuditLog.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        skip: (page - 1) * limit,
+        take: limit,
+        select: { id: true, adminEmail: true, action: true, details: true, ipAddress: true, createdAt: true },
+      }),
+    ]);
+    res.json({ total, page, limit, items });
+  } catch {
+    // Audit table not migrated yet: panel shows an empty log instead of erroring.
+    res.json({ total: 0, page, limit, items: [], unavailable: true });
+  }
 });

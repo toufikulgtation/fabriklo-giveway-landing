@@ -78,12 +78,30 @@ model OtpCode {
 }
 
 model AdminUser {
-  id           Int      @id @default(autoincrement())
-  email        String   @unique
-  passwordHash String   @map("password_hash")
-  createdAt    DateTime @default(now()) @map("created_at")
+  id           Int             @id @default(autoincrement())
+  email        String          @unique
+  passwordHash String          @map("password_hash")
+  createdAt    DateTime        @default(now()) @map("created_at")
+  auditLogs    AdminAuditLog[]
 
   @@map("admin_users")
+}
+
+/* Append-only record of admin actions (draws, cancellations, redemptions,
+   exports, sign-ins). Written by the API only; never edited from the panel. */
+model AdminAuditLog {
+  id        Int        @id @default(autoincrement())
+  adminId   Int?       @map("admin_id")
+  admin     AdminUser? @relation(fields: [adminId], references: [id])
+  adminEmail String?   @map("admin_email")
+  action    String
+  details   String?
+  ipAddress String?    @map("ip_address")
+  createdAt DateTime   @default(now()) @map("created_at")
+
+  @@index([createdAt])
+  @@index([action])
+  @@map("admin_audit_logs")
 }
 
 model RegistrationAttempt {
