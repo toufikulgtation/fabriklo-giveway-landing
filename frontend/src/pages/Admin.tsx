@@ -945,6 +945,17 @@ function RegistrationsScreen({
                 <tr key={r.id} className="border-t border-[#f0e9da]">
                   <td className="py-3.5 pr-4">
                     <Participant name={r.name} phone={r.phone} />
+                    {r.riskFlags?.possible_same_device ? (
+                      <span
+                        className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-[#fff3d6] px-2.5 py-0.5 text-[11px] font-extrabold text-[#8a6100]"
+                        title="Hardware signals closely match another registration. Review before the draw."
+                      >
+                        Possible same device
+                        {typeof r.riskFlags.device_match_score === "number"
+                          ? ` · ${r.riskFlags.device_match_score}% match`
+                          : ""}
+                      </span>
+                    ) : null}
                   </td>
                   <td className="py-3.5 pr-4">
                     <SizeTag size={r.size} />

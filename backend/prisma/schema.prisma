@@ -45,6 +45,9 @@ model Registration {
   address               String
   size                  ShirtSize?
   deviceFingerprintHash String             @map("device_fingerprint_hash")
+  // Hardware-bound signals (GPU, screen, fonts…) for cross-browser
+  // same-device fuzzy matching. See backend/src/lib/deviceMatch.ts.
+  deviceSignals         Json?              @map("device_signals")
   ipAddress             String?            @map("ip_address")
   userAgent             String?            @map("user_agent")
   code                  String?            @unique

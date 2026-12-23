@@ -18,6 +18,7 @@ import {
 import { api, ApiError } from "../lib/api";
 import type { CampaignStatus } from "../lib/api";
 import { getDeviceFingerprint } from "../lib/fingerprint";
+import { getDeviceSignals } from "../lib/deviceSignals";
 import OtpInput from "../components/OtpInput";
 import { logo, productFront } from "../assets/images";
 
@@ -422,13 +423,14 @@ export default function Landing() {
     }
     setSubmitting(true);
     try {
-      const fingerprint = await getDeviceFingerprint();
+      const [fingerprint, deviceSignals] = await Promise.all([getDeviceFingerprint(), getDeviceSignals()]);
       const res = await api.startRegistration({
         name: values.name,
         phone: normalizePhone(values.phone),
         address: values.address,
         size: values.size,
         fingerprint,
+        deviceSignals,
         turnstileToken,
       });
       setPhone(res.phone);

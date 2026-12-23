@@ -6,6 +6,12 @@ import { generateOtp, generateRegistrationCode, hashFingerprint, hashOtp, timing
 import { sendSms } from "../services/sms";
 import { verifyTurnstile } from "../services/turnstile";
 import { otpSendLimiter, otpVerifyLimiter } from "../middleware/rateLimit";
+import {
+  bestDeviceMatchScore,
+  DEVICE_MATCH_BLOCK_SCORE,
+  DEVICE_MATCH_FLAG_SCORE,
+  DeviceSignals,
+} from "../lib/deviceMatch";
 
 export const registrationRouter = Router();
 
@@ -63,20 +69,74 @@ registrationRouter.get("/campaign/status", async (_req: Request, res: Response) 
   });
 });
 
+// Hardware-bound device signals (see lib/deviceMatch.ts). Optional so an
+// older cached frontend without signals can still register; bounded so the
+// payload cannot be abused as free-form storage.
+const deviceSignalsSchema = z
+  .object({
+    webglVendor: z.string().max(200).nullable().optional(),
+    webglRenderer: z.string().max(300).nullable().optional(),
+    webglMaxTextureSize: z.number().int().min(0).max(1_000_000).nullable().optional(),
+    canvasHash: z.string().max(64).nullable().optional(),
+    audioHash: z.string().max(64).nullable().optional(),
+    fontsHash: z.string().max(64).nullable().optional(),
+    screenWidth: z.number().int().min(0).max(100_000).nullable().optional(),
+    screenHeight: z.number().int().min(0).max(100_000).nullable().optional(),
+    colorDepth: z.number().int().min(0).max(128).nullable().optional(),
+    pixelRatio: z.number().min(0).max(20).nullable().optional(),
+    hardwareConcurrency: z.number().int().min(0).max(1024).nullable().optional(),
+    deviceMemory: z.number().min(0).max(4096).nullable().optional(),
+    timezone: z.string().max(100).nullable().optional(),
+    timezoneOffset: z.number().int().min(-2000).max(2000).nullable().optional(),
+    languages: z.array(z.string().max(35)).max(5).optional(),
+    platform: z.string().max(100).nullable().optional(),
+    maxTouchPoints: z.number().int().min(0).max(100).nullable().optional(),
+  })
+  .optional();
+
 const startSchema = z.object({
   name: z.string().trim().min(2).max(100),
   phone: z.string().trim().min(6).max(20),
   address: z.string().trim().min(5).max(300),
   size: z.enum(["M", "L", "XL", "XXL"]),
   fingerprint: z.string().trim().min(8).max(200),
+  deviceSignals: deviceSignalsSchema,
   turnstileToken: z.string().optional(),
 });
+
+/**
+ * Highest hardware-signal match score against existing registrations.
+ * Candidates are capped at the most recent 5,000 non-cancelled rows with
+ * signals — plenty for this campaign and keeps the check O(n) with a small
+ * constant. Beyond that scale, prefilter by timezone/screen in SQL first.
+ */
+const DEVICE_MATCH_CANDIDATE_LIMIT = 5000;
+
+async function deviceMatchScore(
+  campaignId: number,
+  signals: DeviceSignals | undefined,
+  excludeRegistrationId?: number
+): Promise<number> {
+  if (!signals) return 0;
+  const candidates = await (prisma.registration as any).findMany({
+    where: {
+      campaignId,
+      status: { not: "cancelled" },
+      deviceSignals: { not: null },
+      ...(excludeRegistrationId ? { id: { not: excludeRegistrationId } } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    take: DEVICE_MATCH_CANDIDATE_LIMIT,
+    select: { id: true, deviceSignals: true },
+  });
+  return bestDeviceMatchScore(signals, candidates);
+}
 
 /* POST /api/registrations/start */
 registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Request, res: Response) => {
   const parsed = startSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Please fill in all fields correctly." });
-  const { name, address, size, fingerprint, turnstileToken } = parsed.data;
+  const { name, address, size, fingerprint, deviceSignals, turnstileToken } = parsed.data;
 
   const phone = normalizeBdPhone(parsed.data.phone);
   if (!phone) return res.status(400).json({ error: "Please enter a valid Bangladeshi mobile number." });
@@ -107,6 +167,24 @@ registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Requ
     });
   }
 
+  // 1b) Same-device check via hardware signals. The browser fingerprint
+  // changes across browsers (Chrome -> Edge) and the phone can be swapped,
+  // but GPU/screen/fonts/canvas traits stay the same on one machine.
+  // A near-certain match is blocked here, before captcha/OTP; a mid-range
+  // match is allowed and flagged for admin review (see risk flags below).
+  const matchScore = await deviceMatchScore(
+    campaign.id,
+    deviceSignals as DeviceSignals | undefined,
+    isSamePending && existing ? existing.id : undefined
+  );
+  if (matchScore >= DEVICE_MATCH_BLOCK_SCORE) {
+    await logAttempt(phone, fpHash, ip, "rejected", `duplicate_device_signals_${matchScore}`);
+    return res.status(409).json({
+      error: "This mobile number or device has already been registered.",
+      code: "already_registered",
+    });
+  }
+
   // 2) Captcha (skipped in dev when not configured).
   const captchaOk = await verifyTurnstile(turnstileToken, ip);
   if (!captchaOk) {
@@ -126,15 +204,27 @@ registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Requ
     ip ? prisma.registration.count({ where: { campaignId: campaign.id, ipAddress: ip, status: { not: "cancelled" } } }) : 0,
     prisma.registration.count({ where: { campaignId: campaign.id, address, status: { not: "cancelled" } } }),
   ]);
-  const riskFlags: Record<string, boolean> = {};
+  const riskFlags: Record<string, boolean | number> = {};
   if (sameIpCount >= 3) riskFlags.same_ip_many = true;
   if (sameAddressCount >= 3) riskFlags.same_address_many = true;
+  if (matchScore >= DEVICE_MATCH_FLAG_SCORE) {
+    riskFlags.possible_same_device = true;
+    riskFlags.device_match_score = matchScore;
+  }
 
   // 5) Create or refresh the pending registration.
   if (isSamePending && existing) {
     await prisma.registration.update({
       where: { id: existing.id },
-      data: { name, address, size, ipAddress: ip ?? null, userAgent: req.get("user-agent") ?? null, riskFlags } as any,
+      data: {
+        name,
+        address,
+        size,
+        ipAddress: ip ?? null,
+        userAgent: req.get("user-agent") ?? null,
+        deviceSignals: deviceSignals ?? undefined,
+        riskFlags,
+      } as any,
     });
   } else {
     await prisma.registration.create({
@@ -145,6 +235,7 @@ registrationRouter.post("/registrations/start", otpSendLimiter, async (req: Requ
         address,
         size,
         deviceFingerprintHash: fpHash,
+        deviceSignals: deviceSignals ?? null,
         ipAddress: ip ?? null,
         userAgent: req.get("user-agent") ?? null,
         status: "pending_otp",

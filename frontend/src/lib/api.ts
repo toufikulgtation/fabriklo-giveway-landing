@@ -1,3 +1,5 @@
+import type { DeviceSignals } from "./deviceSignals";
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "http://localhost:4000";
 
 export class ApiError extends Error {
@@ -44,6 +46,8 @@ export const api = {
     /** T-shirt size chosen on the form; saved by the backend. */
     size: "M" | "L" | "XL" | "XXL";
     fingerprint: string;
+    /** Hardware-bound signals for cross-browser same-device matching. */
+    deviceSignals?: DeviceSignals;
     turnstileToken?: string;
   }) =>
     request<{ message: string; phone: string }>("/api/registrations/start", {
@@ -96,7 +100,7 @@ export interface AdminRegistration {
   code: string | null;
   status: string;
   ipAddress?: string | null;
-  riskFlags?: string[] | null;
+  riskFlags?: Record<string, boolean | number> | null;
   createdAt: string;
   verifiedAt: string | null;
   isWinner: boolean;
